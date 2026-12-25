@@ -1,4 +1,4 @@
-# gill
+# ![Gill](assets/gill-banner.png)
 
 An interactive line filter for shell pipelines, written in [Blood](https://github.com/anomalyco/blood).
 
