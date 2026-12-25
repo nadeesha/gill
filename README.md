@@ -8,21 +8,46 @@ An interactive line filter for shell pipelines, written in [Blood](https://githu
 > The CLI may change. The picker keeps all input in memory, so long-running
 > streams can exhaust available memory.
 
+## Quick install
+
+Sign in to GitHub CLI with an account that has access to this private repo.
+Then clone, build and link Gill in one step.
+
+```sh
+gh repo clone https://github.com/nadeesha/gill && cd gill && make install
+export PATH="$HOME/.local/bin:$PATH"
+gill --version
+```
+
+Already in the checkout? Run `make install`. If `~/.local/bin` isn't on your
+`PATH`, add the `export` line above to `~/.zshrc` or `~/.bashrc` for future shells.
+
+You'll need Make and Clang (Xcode Command Line Tools on macOS, Clang 16+
+on Linux). If Blood is missing, the installer uses `curl` and `tar` to fetch
+[Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23),
+verifies its SHA-256, and extracts it into `.tools/compiler/`. Automatic
+setup supports Apple Silicon and Linux arm64 or x86-64.
+
+Gill installs to `~/.local/gill/bin/gill` with a symlink at `~/.local/bin/gill`.
+The installer leaves shell startup files and other commands alone. To update, run
+`git pull --ff-only && make install`. For another location, use
+`make install PREFIX="$HOME/apps"` and put `$HOME/apps/bin` on your `PATH`.
+
+## Using Gill
+
 Type to narrow the list, mark lines with Tab, and press Enter to send the
 selection to stdout. Gill reads keyboard input and draws on `/dev/tty`, so it
 can sit in the middle of a pipeline.
 
 ```sh
-git ls-files | ./gill
-git log --oneline | ./gill -q 'fix -merge'
-./gill -F paths.txt
-docker logs -f api 2>&1 | ./gill -q 'timeout -health'
-./gill -f 'error -debug' server.log | head
+git ls-files | gill
+git log --oneline | gill -q 'fix -merge'
+gill -F paths.txt
+docker logs -f api 2>&1 | gill -q 'timeout -health'
+gill -f 'error -debug' server.log | head
 ```
 
 [Build and test](#build-and-test) · [Replace peco and fzf](#replace-peco-and-fzf-on-path) · [Benchmarks](#benchmarks) · [Safety in Blood](#safety-in-blood)
-
-## Using Gill
 
 Space-separated words must all occur on the line, in any order. Prefix a word
 with `-` to exclude it, or use `\-full` to search for the literal text `-full`.
@@ -63,13 +88,11 @@ Both keep input order. Your existing installations stay in place.
 > fail. Skip the wrappers if you rely on those features. Use `gill -F` or
 > `gill --filter TEXT` directly instead.
 
-After [building Gill](#build-and-test), run this once from the repository
-root in Bash or Zsh. Omit the symlink or the wrapper if you only want one.
+After the [default install](#quick-install), run this once in Bash or Zsh.
+Omit the symlink or the wrapper if you only want one.
 
 ```sh
 bin="$HOME/.local/gill/bin"
-mkdir -p "$bin"
-install -m 755 ./gill "$bin/gill"
 
 # peco
 ln -s gill "$bin/peco"
@@ -142,8 +165,9 @@ for the scope of the checks.
 ## Build and test
 
 Tested with Blood 0.0.23 on Apple Silicon and Ubuntu 24.04 arm64.
-Install the [Blood toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
-and Clang, then run the following from this directory.
+After [quick install](#quick-install), run the following from the checkout.
+To build without installing Gill, provide Blood and Clang on `PATH` and run
+the same commands. Use `./gill` for the local binary.
 
 ```sh
 make

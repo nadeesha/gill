@@ -1,17 +1,21 @@
 export PATH := $(CURDIR)/.tools/compiler:$(CURDIR)/.tools:$(PATH)
-BLOOD ?= blood
+BLOOD ?= $(if $(wildcard .tools/compiler/blood),./.tools/compiler/blood,blood)
 PYTHON ?= python3
+PREFIX ?= $(HOME)/.local
 
-.PHONY: all test bench linux-bench
+.PHONY: all install test bench linux-bench
 all: gill
 
+install:
+	@sh scripts/install.sh "$(PREFIX)" "$(BLOOD)"
+
 gill: $(wildcard *.blood)
-	$(BLOOD) build -o $@
+	"$(BLOOD)" build -o $@
 
 test: gill
-	$(BLOOD) check
-	$(BLOOD) lint
-	$(BLOOD) test
+	"$(BLOOD)" check
+	"$(BLOOD)" lint
+	"$(BLOOD)" test
 	$(PYTHON) bench/test_cli.py -v
 
 bench: gill
@@ -34,7 +38,7 @@ linux-compare:
 
 .PHONY: properties
 properties:
-	$(BLOOD) test --engine vm --tag property --seeds 256
+	"$(BLOOD)" test --engine vm --tag property --seeds 256
 
 .PHONY: charts
 charts:
