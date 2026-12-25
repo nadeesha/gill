@@ -20,7 +20,7 @@ docker logs -f api 2>&1 | ./gill -q 'timeout -health'
 ./gill -f 'error -debug' server.log | head
 ```
 
-[Build and test](#build-and-test) · [Benchmarks](#benchmarks) · [Safety in Blood](#safety-in-blood)
+[Build and test](#build-and-test) · [Replace peco and fzf](#replace-peco-and-fzf-on-path) · [Benchmarks](#benchmarks) · [Safety in Blood](#safety-in-blood)
 
 ## Using Gill
 
@@ -48,6 +48,54 @@ original bytes and terminates each selected line with LF.
 Use `-q TEXT` to start with a query or `-f TEXT` to print all matches without a
 terminal. A single filename or stdin is accepted. Exit statuses are 0 for a
 selection, 1 for no match, 2 for usage or I/O errors, and 130 for cancellation.
+
+## Replace peco and fzf on PATH
+
+For simple pipelines like `git ls-files | fzf`, put a dedicated directory
+ahead of the original commands. The `peco` name runs Gill's literal matcher.
+The `fzf` wrapper adds `-F` for fuzzy matching and forwards your arguments.
+Both keep input order. Your existing installations stay in place.
+
+> [!CAUTION]
+> This affects scripts and shell integrations that look up these names on
+> `PATH`. Gill takes a file or piped input and understands only its own flags.
+> Options such as `fzf --preview`, `fzf --bind` and `peco --select-all` will
+> fail. Skip the wrappers if you rely on those features. Use `gill -F` or
+> `gill --filter TEXT` directly instead.
+
+After [building Gill](#build-and-test), run this once from the repository
+root in Bash or Zsh. Omit the symlink or the wrapper if you only want one.
+
+```sh
+bin="$HOME/.local/gill/bin"
+mkdir -p "$bin"
+install -m 755 ./gill "$bin/gill"
+
+# peco
+ln -s gill "$bin/peco"
+
+# fzf
+cat > "$bin/fzf" <<'EOF'
+#!/bin/sh
+exec "${0%/*}/gill" -F "$@"
+EOF
+chmod 755 "$bin/fzf"
+```
+
+Try it in the current shell first. The first path listed for each command
+should be in `~/.local/gill/bin`. An alias or shell function can take priority.
+
+```sh
+export PATH="$HOME/.local/gill/bin:$PATH"
+hash -r
+type -a peco fzf
+printf 'apple\napricot\n' | peco --filter app  # apple
+printf 'apple\napricot\n' | fzf --filter apt   # apricot
+```
+
+To make it permanent, add the `export PATH` line to the end of `~/.zshrc`
+or `~/.bashrc`. To undo it, remove that line and open a fresh terminal.
+Run the benchmarks with the original peco and fzf on `PATH`.
 
 ## Benchmarks
 
