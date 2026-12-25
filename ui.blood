@@ -1,0 +1,83 @@
+namespace gill
+
+priv fn interact(tty: std.os.Fd, input: std.os.Fd, mut p: Picker, mut lines: Lines) -> u8 needs { std.os.Libc, Posix, std.sys.Clock } fails { std.os.Errno } {
+    let fd = tty.borrow().raw_fd()
+    let err = std.os.term_exit_enter_raw(fd, fd)
+    if err != 0 { fail std.os.Errno { code: err } }
+    defer { let _ = std.os.term_exit_finish_for(fd, 1) }
+    let screen = std.os.term_exit_step_for(fd, 1, "\x1b[?1049h\x1b[?25l", "\x1b[0m\x1b[?25h\x1b[?1049l")
+    if screen != 0 { fail std.os.Errno { code: screen } }
+
+    let eof = false
+    let last: u64 = 0
+    let dirty = true
+    let force = true
+    let size = std.os.term_winsize(fd)?
+    let buf = std.bytes.Bytes.zeroed(4096)
+    loop {
+        let page = std.num.max(size.rows.to_u64(), 3) - 2
+        let width = std.num.max(size.cols.to_u64(), 10) - 1
+        let pending = p.scanned + 1 < lines.starts.len()
+        if dirty && (force || (eof && !pending) || std.sys.Clock.now() - last >= 16000000) {
+            std.os.write_all(tty, paint(p, lines, eof, width, page))?
+            last = std.sys.Clock.now()
+            dirty = false
+            force = false
+        }
+        let timeout: WaitMillis = if pending { 0 } else if dirty { 16 } else { 200 }
+        let (key_ready, input_ready) = wait_for(fd, input.borrow().raw_fd(), eof, timeout)?
+        if (!key_ready && !input_ready) || std.os.term_exit_take_resumed() != 0 {
+            let next = std.os.term_winsize(fd)?
+            if next != size { size = next; dirty = true; force = true }
+        }
+        if input_ready {
+            let old = lines.data.len()
+            eof = lines.data.read_from_fd_upto(input, READ_SIZE)? == 0
+            index_chunk(mut lines, old, eof)
+            dirty = true
+        }
+        if key_ready {
+            let n = tty.read(mut buf.slice_mut(0, 4096))?
+            if n == 0 { return 130 }
+            match keys(mut p, lines, buf.view_of()[0..n], page) {
+                .Cancel => return 130,
+                .Accept => return 0,
+                .Stay => (),
+            }
+            force = true
+            dirty = true
+        }
+        if p.scanned + 1 < lines.starts.len() {
+            advance(mut p, lines, 16384)
+            dirty = true
+        }
+    }
+}
+
+priv fn pick(input: std.os.Fd, output: std.os.Fd, opts: Options) -> u8 needs { std.os.Libc, Posix, std.sys.Clock } fails { std.os.Errno } {
+    let tty = std.os.open("/dev/tty", std.os.O_RDWR, 0) catch {
+        std.os.Errno { .. } => {
+            std.os.eprint("gill: no controlling terminal (try --filter TEXT)\n")?
+            return 2
+        }
+    }
+    defer { let _ = try std.os.close(move tty) }
+    let p = Picker { mode: opts.mode, query: compile_query(opts.query, opts.mode, opts.fuzzy) }
+    p.text.push_str(opts.query)
+    let lines = Lines {}
+    // read_from_fd_upto reserves one full read even when it returns EOF.
+    let size = std.num.min(std.os.regular_file_size(input), 134217728)
+    lines.data.reserve(size + READ_SIZE)
+    let status = interact(tty, input, mut p, mut lines)?
+    if status != 0 { return status }
+    let ids = p.marks.items()
+    if ids.is_empty() {
+        if total(p) == 0 { return 1 }
+        ids.push(row_id(p, p.cursor))
+    }
+    ids.sort()
+    for id in ids {
+        std.os.write_all(output, lines.data.view_of()[lines.starts[id]..lines.starts[id + 1]])?
+    }
+    0
+}

@@ -1,0 +1,22 @@
+1000000 rows, rtq -> rtqn, 1002 -> 1 matches, milliseconds
+0 gill 0.756
+0 peco 52.6
+0 fzf 2.094
+1 peco 52.738
+1 fzf 3.225
+1 gill 1.174
+2 fzf 2.461
+2 gill 1.898
+2 peco 52.376
+3 gill 0.405
+3 peco 52.57
+3 fzf 5.402
+4 peco 52.206
+4 fzf 2.145
+4 gill 0.516
+5 fzf 4.581
+5 gill 2.124
+5 peco 52.411
+median gill 1.174
+median peco 52.411
+median fzf 3.225

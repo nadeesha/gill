@@ -1,0 +1,85 @@
+namespace gill
+
+// Limit decoding work to the viewport. Never send input control bytes to the tty.
+priv fn clip(raw: [u8], width: u64) -> str {
+    let s = std.text.from_utf8_lossy(raw[0..std.num.min(raw.len, width * 8)])
+    let result = ""
+    let cols: u64 = 0
+    for ch in s.chars() {
+        let c: std.text.Char = if ch < 32 || (ch >= 127 && ch < 160) { ' ' } else { ch }
+        cols += std.text.char_width(c)
+        if cols > width { break }
+        std.text.push_char(mut result, c)
+    }
+    result
+}
+
+priv fn highlight(mut buf: std.bytes.Bytes, s: [u8], query: Query) {
+    let marks = Vec.filled<bool>(s.len, false)
+    for term in query.terms {
+        if term.exclude { continue }
+        if !query.fuzzy {
+            let at = literal(s, term.text, term.fold)
+            if at < s.len {
+                for k in at..at + term.text.len() { marks[k] = true }
+            }
+        } else {
+            let start: u64 = 0
+            let i: u64 = 0
+            while i < term.text.len() {
+                let j = i + 1
+                while j < term.text.len() && (term.text[j] & 192) == 128 { j += 1 }
+                let at = start + literal(s[start..s.len], term.text.view_of()[i..j], term.fold)
+                if at == s.len { break }
+                start = at + (j - i)
+                for k in at..start { marks[k] = true }
+                i = j
+            }
+        }
+    }
+    let lit = false
+    for i in 0..s.len {
+        if marks[i] != lit {
+            lit = marks[i]
+            buf.push_str(if lit { "\x1b[1;38;5;81m" } else { "\x1b[22;39m" })
+        }
+        buf.push_byte(s[i])
+    }
+}
+
+priv fn paint(p: Picker, lines: Lines, eof: bool, width: u64, page: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let n = total(p)
+    let count = lines.starts.len() - 1
+    let progress = if !eof || p.scanned < count { " ..." } else { "" }
+    let kind = if p.query.fuzzy { "fuzzy" } else { "literal" }
+    let marks = p.marks.len()
+    let status = "$n/$count$progress   $kind   $marks marked   Tab mark   ^F mode   Enter pick   Esc quit"
+    out.push_str("\x1b[H\x1b[0m\x1b[2K\x1b[1;38;5;81mgill › \x1b[0m")
+    let text = std.text.from_utf8_lossy(p.text)
+    let start: u64 = 0
+    if text.len() > width - 8 { start = text.floor_char_boundary(text.len() - (width - 8)) }
+    out.push_str(clip(text[start..text.len()], width - 8))
+    out.push_str("\x1b[7m \x1b[0m\r\n\x1b[2K\x1b[2m")
+    out.push_str(clip(status, width))
+    out.push_str("\x1b[0m")
+    let top = p.cursor / page * page
+    for i in top..std.num.min(top + page, n) {
+        let id = row_id(p, i)
+        out.push_str("\r\n\x1b[2K")
+        if i == p.cursor { out.push_str("\x1b[48;5;24m› ") }
+        else { out.push_str("  ") }
+        out.push_str(if p.marks.contains(id) { "● " } else { "  " })
+        let s = clip(row(lines, id), width - 4)
+        highlight(mut out, s, p.query)
+        out.push_str("\x1b[K\x1b[0m")
+    }
+    if n == 0 && eof && p.scanned == count { out.push_str("\r\n\x1b[2K  No matches") }
+    out.push_str("\x1b[J")
+    out
+}
+
+test "safe display clips wide characters and strips terminal controls" {
+    assert clip("a猫b", 3) == "a猫"
+    assert clip("a\x1b\tb", 4) == "a  b"
+}

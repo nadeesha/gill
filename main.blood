@@ -1,0 +1,94 @@
+namespace gill
+
+priv const READ_SIZE: u64 = 262144
+
+priv const HELP: str = """
+gill — pick lines from a file or pipe
+Usage: gill [options] [FILE]
+
+  -q, --query TEXT    Start with a query
+  -f, --filter TEXT   Print every matching line without opening a terminal
+  -s, --sensitive     Match case exactly
+  -i, --ignore-case   Ignore ASCII case (default: smart case per word)
+  -F, --fuzzy         Match ordered characters, keeping input order
+  -h, --help          Show this help
+  -V, --version       Print the version
+
+All space-separated words must match. Use -word to exclude, \\-word for a literal.
+Type to filter. Arrows or Ctrl-P/N move, Tab marks, Ctrl-U clears, Ctrl-F
+toggles fuzzy mode. Enter prints marked lines or the cursor line. Esc cancels.
+"""
+
+priv struct Options {
+    query: str = ""
+    mode: CaseMode = .Smart
+    fuzzy: bool = false
+    batch: bool = false
+    path: str = ""
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.os.Libc, Posix, std.sys.Clock } fails { std.os.Errno } {
+    let opts = Options {}
+    let i: u64 = 0
+    let flags = true
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !flags || !arg.starts_with("-") || arg == "-" {
+            if !opts.path.is_empty() { std.os.eprint("gill: expected just one input file\n")?; return 2 }
+            opts.path = arg.clone()
+        } else if arg == "--" {
+            flags = false
+        } else if arg == "-h" || arg == "--help" {
+            std.os.print("$HELP\n")?
+            return 0
+        } else if arg == "-V" || arg == "--version" {
+            std.os.print("gill 0.1.0\n")?
+            return 0
+        } else if arg == "-s" || arg == "--sensitive" {
+            opts.mode = .Sensitive
+        } else if arg == "-i" || arg == "--ignore-case" {
+            opts.mode = .Ignore
+        } else if arg == "-F" || arg == "--fuzzy" {
+            opts.fuzzy = true
+        } else if arg == "-q" || arg == "--query" || arg == "-f" || arg == "--filter" {
+            if i == args.len() { std.os.eprint("gill: missing query after $arg\n")?; return 2 }
+            opts.batch = arg == "-f" || arg == "--filter"
+            opts.query = args[i].clone()
+            if opts.query.contains("\n") {
+                std.os.eprint("gill: queries must fit on one line\n")?
+                return 2
+            }
+            i += 1
+        } else {
+            std.os.eprint("gill: unknown option $arg (try --help)\n")?
+            return 2
+        }
+    }
+    let stdin = opts.path == "" || opts.path == "-"
+    if stdin && !opts.batch && (try std.os.term_winsize(0)).is_ok() {
+        std.os.eprint("gill: pipe lines in or pass a file (try --help)\n")?
+        return 2
+    }
+    let input = if stdin { std.os.from_raw(0) } else {
+        std.os.open(opts.path, std.os.O_RDONLY, 0) catch {
+            std.os.Errno { code } => { std.os.eprint("gill: cannot open ${opts.path} (errno $code)\n")?; return 2 }
+        }
+    }
+    defer { let _ = try std.os.close(move input) }
+    let output = std.os.from_raw(1)
+    defer { let _ = try std.os.close(move output) }
+    if opts.batch { filter(input, output, compile_query(opts.query, opts.mode, opts.fuzzy))? }
+    else { pick(input, output, opts)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, Posix, std.sys.Host } {
+        run(std.os.args()) catch {
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("gill: I/O error (errno $code)")
+                2
+            }
+        }
+    }
+}

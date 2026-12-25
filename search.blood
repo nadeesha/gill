@@ -1,0 +1,140 @@
+namespace gill
+
+@derive(Copy, Eq)
+priv enum CaseMode { Smart, Sensitive, Ignore }
+
+priv struct Term {
+    text: Vec<u8>
+    exclude: bool
+    fold: bool
+}
+
+priv struct Query {
+    terms: Vec<Term>
+    fuzzy: bool
+}
+
+priv fn compile_query(s: str, mode: CaseMode, fuzzy: bool) -> Query {
+    let terms: Vec<Term> = []
+    for part in s.split(" ") {
+        if part.is_empty() { continue }
+        let exclude = part.starts_with("-") && part.len() > 1
+        let start: u64 = if exclude || part.starts_with("\\-") { 1 } else { 0 }
+        let word = part[start..part.len()].clone()
+        let lower = std.text.ascii_lower_str(word)
+        let fold = mode == .Ignore || (mode == .Smart && lower == word)
+        let text = if fold { std.bytes.of_str(lower) } else { std.bytes.of_str(word) }
+        terms.push(Term { text: move text, exclude, fold })
+    }
+    Query { terms: move terms, fuzzy }
+}
+
+// Return the first match offset, or the length of the input on a miss.
+priv fn literal(line: [u8], word: [u8], fold: bool) -> u64 {
+    if !fold { return std.bytes.find(line, 0, line.len, word) }
+    if word.len == 0 || word.len > line.len { return line.len }
+    let first = word[0]
+    let upper = std.text.ascii_upper(first)
+    let end = line.len - word.len + 1
+    let i: u64 = 0
+    while i < end {
+        i = std.bytes.find_byte2(line, i, end, first, upper)
+        if i >= end { break }
+        let j: u64 = 1
+        while j < word.len && std.text.ascii_lower(line[i + j]) == word[j] { j += 1 }
+        if j == word.len { return i }
+        i += 1
+    }
+    line.len
+}
+
+priv fn subsequence(line: [u8], word: [u8], fold: bool) -> bool {
+    if line.len < word.len { return false }
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < word.len {
+        // Avoid a general substring search and slice construction per ASCII byte.
+        let b = word[j]
+        if b < 128 {
+            let at = if fold { std.bytes.find_byte2(line, i, line.len, b, std.text.ascii_upper(b)) }
+                     else { std.bytes.find_byte(line, i, line.len, b) }
+            if at == line.len { return false }
+            i = at + 1
+            j += 1
+            continue
+        }
+        // Match each UTF-8 character as a unit.
+        let start = j
+        j += 1
+        while j < word.len && (word[j] & 192) == 128 { j += 1 }
+        let at = literal(line[i..line.len], word[start..j], fold)
+        if at == line.len - i { return false }
+        i += at + (j - start)
+    }
+    true
+}
+
+priv fn matches(line: [u8], q: Query) -> bool {
+    for term in q.terms {
+        let found = if q.fuzzy && !term.exclude {
+            subsequence(line, term.text, term.fold)
+        } else {
+            literal(line, term.text, term.fold) != line.len
+        }
+        if found == term.exclude { return false }
+    }
+    true
+}
+
+test "words, negative terms, escaped hyphens and smart case" {
+    let q = compile_query("api  log -test", .Smart, false)
+    assert matches("LOG/api", q)
+    assert !matches("api/log/test", q)
+    assert !matches("api", q)
+    assert !matches("api", compile_query("API", .Smart, false))
+    assert matches("-test", compile_query("\\-test", .Smart, false))
+    assert matches("", compile_query("", .Smart, false))
+}
+
+test "fuzzy matches in order and exclusions remain literal" {
+    let q = compile_query("gp -tmp", .Smart, true)
+    assert matches("Git/project", q)
+    assert !matches("project/g", q)
+    assert !matches("tmp/git/project", q)
+    assert matches("猫 abc", compile_query("猫c", .Smart, true))
+}
+
+// A fuzzy match must contain every byte of every positive term. Use a small
+// sample to pick a selective byte. Only the full matcher can accept a row.
+// A misleading sample can cost time but cannot change the result.
+@derive(Copy)
+priv struct Probe { lo: u8, hi: u8 }
+
+priv fn fuzzy_probe(data: [u8], q: Query) -> Option<Probe> {
+    if !q.fuzzy || q.terms.is_empty() || data.len < 256 { return .None }
+    let counts: [u64; 256] = [0; 256]
+    let sampled = std.num.min(data.len, 2048)
+    for i in 0..sampled { counts[data[i].to_u64()] += 1 }
+    // For common bytes, just scan the rows instead of locating each candidate.
+    let best = sampled / 96
+    let probe: Option<Probe> = .None
+    for term in q.terms {
+        if term.exclude { continue }
+        for b in term.text {
+            let upper = if term.fold { std.text.ascii_upper(b) } else { b }
+            let freq = counts[b.to_u64()]
+            if upper != b { freq += counts[upper.to_u64()] }
+            if freq < best {
+                best = freq
+                probe = .Some(Probe { lo: b, hi: upper })
+                if best == 0 { return probe }
+            }
+        }
+    }
+    probe
+}
+
+priv fn probe_offset(data: [u8], probe: Probe) -> u64 {
+    if probe.lo == probe.hi { std.bytes.find_byte(data, 0, data.len, probe.lo) }
+    else { std.bytes.find_byte2(data, 0, data.len, probe.lo, probe.hi) }
+}

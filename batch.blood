@@ -1,0 +1,54 @@
+namespace gill
+
+// Search entire blocks for a literal or a required fuzzy byte before finding line boundaries.
+// Most of a sparse input can then be skipped without touching a line index.
+priv fn filter_block(data: [u8], q: Query, mut out: std.bytes.Bytes) {
+    let anchored = !q.fuzzy && !q.terms.is_empty() && !q.terms[0].exclude
+    let probe = fuzzy_probe(data, q)
+    let start: u64 = 0
+    while start < data.len {
+        let at = start
+        if anchored || probe.is_some() {
+            at += if probe is .Some(key) { probe_offset(data[start..data.len], key) }
+                  else { literal(data[start..data.len], q.terms[0].text, q.terms[0].fold) }
+            if at >= data.len { break }
+            if std.bytes.rfind_byte(data[start..at], 10) is .Some(prev) {
+                start += prev + 1
+            }
+        }
+        let end = std.bytes.find_byte(data, at, data.len, 10)
+        if (anchored && q.terms.len() == 1) || matches(data[start..end], q) {
+            out.push_bytes(data[start..end])
+            out.push_byte(10)
+        }
+        start = end + 1
+    }
+}
+
+priv fn filter(input: std.os.Fd, output: std.os.Fd, q: Query) -> u8 needs { std.os.Libc } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let status: u8 = 1
+    loop {
+        let old_len = data.len()
+        let n = data.read_from_fd_upto(input, READ_SIZE)?
+        let end = if n == 0 { data.len() }
+            else if std.bytes.rfind_byte(data.view_of()[old_len..data.len()], 10) is .Some(last) {
+                old_len + last + 1
+            } else { continue }
+        filter_block(data.view_of()[0..end], q, mut out)
+        if !out.is_empty() {
+            std.os.write_all(output, out)?
+            out.clear()
+            status = 0
+        }
+        if n == 0 { return status }
+        data.consume(end)
+    }
+}
+
+test "batch preserves line boundaries and duplicates" {
+    let out = std.bytes.Bytes.new()
+    filter_block("skip\nabc\nABC\nABC\nx", compile_query("abc", .Smart, false), mut out)
+    assert out.to_str()? == "abc\nABC\nABC\n"
+}

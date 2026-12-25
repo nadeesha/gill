@@ -1,0 +1,43 @@
+namespace gill
+
+// Darwin poll(2) reports POLLNVAL for the /dev/tty alias. select(2) works
+// with the alias, including when stdout and stderr are both redirected.
+// macOS and Linux arm64/x86_64 have a 1024-bit fd_set. The zero high
+// half of micros also supplies Darwin's padding after its 32-bit tv_usec.
+@repr(C)
+priv struct Fds { bits: [u32; 32] }
+@repr(C)
+@derive(Copy)
+priv struct Timeout { seconds: i64, micros: i64 }
+
+priv extern service Posix {
+    fn wait(count: i32, mut reads: Fds, @ptr writes: Option<[u8]>, @ptr errors: Option<[u8]>, mut timeout: Timeout) -> i32 fails { std.os.Errno } = "select";
+}
+
+priv type Descriptor = i32 where self >= 0 && self < 1024
+priv type WaitMillis = i64 where self >= 0 && self < 1000
+
+priv fn watch(mut fds: Fds, fd: Descriptor) {
+    fds.bits[fd.to_u64() / 32] |= 1u32 << (fd % 32).to_u32()
+}
+
+priv fn readable(fds: Fds, fd: Descriptor) -> bool {
+    (fds.bits[fd.to_u64() / 32] & (1u32 << (fd % 32).to_u32())) != 0
+}
+
+priv fn wait_for(tty: i32, input: i32, eof: bool, ms: WaitMillis) -> (bool, bool) needs { Posix } fails { std.os.Errno } {
+    let .Some(tty_fd) = Descriptor.check(tty) else { fail std.os.Errno { code: std.os.EINVAL } }
+    let .Some(input_fd) = Descriptor.check(input) else { fail std.os.Errno { code: std.os.EINVAL } }
+    let fds = Fds { bits: [0; 32] }
+    watch(mut fds, tty_fd)
+    if !eof { watch(mut fds, input_fd) }
+    let timeout = Timeout { seconds: 0, micros: ms * 1000 }
+    let count = std.num.max(tty, input) + 1
+    let _ = Posix.wait(count, mut fds, .None, .None, mut timeout) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return (false, false) }
+            fail std.os.Errno { code }
+        }
+    }
+    (readable(fds, tty_fd), !eof && readable(fds, input_fd))
+}

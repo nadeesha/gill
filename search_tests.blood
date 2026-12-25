@@ -1,0 +1,133 @@
+namespace gill
+
+// Independent reference over Unicode scalars, with no probing or byte search.
+priv fn reference_fuzzy(line: str, word: str, fold: bool) -> bool {
+    let s = if fold { std.text.ascii_lower_str(line) } else { line.clone() }
+    let w = if fold { std.text.ascii_lower_str(word) } else { word.clone() }
+    let pos: u64 = 0
+    for ch in s.chars() {
+        if pos == w.len() { return true }
+        let want = std.text.decode_char(w, pos)
+        if ch == want.c { pos += want.len }
+    }
+    pos == w.len()
+}
+
+priv fn random_word(mut t: std.Tape, length: u64) -> str {
+    let symbols = ["a", "B", "b", "c", "A", "猫", "狗", "é", "🚲"]
+    let s = ""
+    for _ in 0..length { s.push(symbols[t.pick(9)]) }
+    s
+}
+
+@tag("property")
+test "fuzzy search agrees with a scalar reference" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(32)
+    let m = t.pick(8)
+    let line = random_word(mut t, n)
+    let word = random_word(mut t, m)
+    let fold = t.bool()
+    let q = compile_query(word, if fold { .Ignore } else { .Sensitive }, true)
+    assert matches(line, q) == reference_fuzzy(line, word, fold)
+}
+
+@tag("property")
+test "windowed fuzzy search and batch output match an exhaustive scan" (seed: u64, mut t: std.Tape) {
+    let lines = Lines {}
+    let word = if t.bool() { "abc" } else { "猫b" }
+    let negative = t.bool()
+    let text = if negative { "$word -skip" } else { word.clone() }
+    let p = Picker { mode: .Smart, query: compile_query(text, .Smart, true) }
+    let expected: Vec<u64> = []
+    let out = std.bytes.Bytes.new()
+    let n = 5 + t.pick(16)
+    for id in 0..n {
+        let s = "aaaaaa aaaaaaaaaaa 文件 aaaaaaa "
+        let count = t.pick(8)
+        s.push(random_word(mut t, count))
+        if t.bool() { s.push("aB猫BC") }
+        if t.bool() { s.push("skip") }
+        lines.data.push_str(s)
+        lines.data.push_byte(10)
+        if reference_fuzzy(s, word, true) && !(negative && s.contains("skip")) {
+            expected.push(id)
+            out.push_str(s)
+            out.push_byte(10)
+        }
+    }
+    index_chunk(mut lines, 0, true)
+    let window = ScanWindow(1 + t.pick(20))
+    while p.scanned < n { advance(mut p, lines, window) }
+    assert p.hits == expected
+    let got = std.bytes.Bytes.new()
+    filter_block(lines.data.view_of(), p.query, mut got)
+    assert got.to_str()? == out.to_str()?
+}
+
+@tag("property")
+test "query edits during partial scans agree with a fresh search" (seed: u64, mut t: std.Tape) {
+    let lines = Lines {}
+    lines.data.push_str("axbyc\nabc\nABC\n\nb\ncafé\n猫a\n猫猫\n")
+    index_chunk(mut lines, 0, true)
+    let p = Picker { mode: .Smart, query: compile_query("", .Smart, true) }
+    let edits = ["a", "ab", "abc", "aB", "猫", "猫a", "-a", "-ab", "a -c", ""]
+    for _ in 0..8 {
+        advance(mut p, lines, ScanWindow(1 + t.pick(8)))
+        let text = edits[t.pick(10)].clone()
+        p.text.clear()
+        p.text.push_str(text)
+        let fuzzy = t.bool()
+        refresh(mut p, lines, fuzzy)
+        advance(mut p, lines, ScanWindow(1 + t.pick(8)))
+        let q = compile_query(text, .Smart, fuzzy)
+        let expected: Vec<u64> = []
+        for id in 0..p.scanned {
+            if matches(row(lines, id), q) { expected.push(id) }
+        }
+        assert total(p) == expected.len()
+        for i in 0..expected.len() { assert row_id(p, i) == expected[i] }
+    }
+}
+
+test "refinements reject out-of-range descriptors, timeouts and scan windows" {
+    assert Descriptor.check(-1).is_none()
+    assert Descriptor.check(1023).is_some()
+    assert Descriptor.check(1024).is_none()
+    assert WaitMillis.check(1000).is_none()
+    assert WaitMillis.check(-1).is_none()
+    assert ScanWindow.check(0).is_none()
+    assert ScanWindow.check(16384).is_some()
+    assert ScanWindow.check(16385).is_none()
+}
+
+test "narrowing reuses completed rows and checks the remaining stream" {
+    let lines = Lines {}
+    lines.data.push_str("app\napt\naptitude\nmap\n")
+    index_chunk(mut lines, 0, false)
+    let p = Picker { mode: .Smart, query: compile_query("ap", .Smart, true) }
+    advance(mut p, lines, 3)
+    p.text.push_str("apt")
+    refresh(mut p, lines, true)
+    assert p.scanned == 3
+    assert p.hits == [1, 2]
+    let old = lines.data.len()
+    lines.data.push_str("adapt\n")
+    index_chunk(mut lines, old, false)
+    advance(mut p, lines, 10)
+    assert p.hits == [1, 2, 4]
+    erase(mut p.text)
+    refresh(mut p, lines, true)
+    assert p.scanned == 0
+    advance(mut p, lines, 10)
+    assert p.hits == [0, 1, 2, 3, 4]
+}
+
+test "probe sample may miss the only hit and may see frequent false positives" {
+    let lines = Lines {}
+    for _ in 0..300 { lines.data.push_str("abcdefgh\n") }
+    lines.data.push_str("q......a\nAQ\naq\naQq\n")
+    index_chunk(mut lines, 0, true)
+    let p = Picker { mode: .Smart, query: compile_query("aq", .Smart, true) }
+    advance(mut p, lines, 16384)
+    assert p.hits == [301, 302, 303]
+}

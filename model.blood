@@ -1,0 +1,200 @@
+namespace gill
+
+// One growing byte buffer and offsets instead of one allocation per input row.
+// The last offset points to the start of the unfinished line.
+priv struct Lines {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    starts: Vec<u64> = [0]
+}
+
+priv fn index_chunk(mut lines: Lines, from: u64, eof: bool) {
+    let data = lines.data.view_of()
+    let i = from
+    while i < data.len {
+        let end = std.bytes.find_byte(data, i, data.len, 10)
+        if end == data.len { break }
+        i = end + 1
+        lines.starts.push(i)
+    }
+    if eof && lines.starts[lines.starts.len() - 1] < data.len {
+        lines.data.push_byte(10)
+        lines.starts.push(lines.data.len())
+    }
+}
+
+priv fn row(lines: Lines, id: u64) -> [u8] from { lines } {
+    lines.data.view_of()[lines.starts[id]..lines.starts[id + 1] - 1]
+}
+
+priv struct Picker {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    mode: CaseMode
+    query: Query
+    hits: Vec<u64> = []
+    scanned: u64 = 0
+    cursor: u64 = 0
+    marks: Set<u64> = Set.new()
+}
+
+// Extending one positive word under the same case rule cannot introduce
+// new matches in the already scanned prefix. Deletions and toggles can.
+priv fn narrows(old: Query, next: Query) -> bool {
+    if old.fuzzy != next.fuzzy || old.terms.len() != 1 || next.terms.len() != 1 { return false }
+    let a = old.terms[0]
+    let b = next.terms[0]
+    !a.exclude && !b.exclude && a.fold == b.fold && std.bytes.starts_with(b.text, a.text)
+}
+
+priv fn refresh(mut p: Picker, lines: Lines, fuzzy: bool) {
+    let next = compile_query(std.text.from_utf8_lossy(p.text), p.mode, fuzzy)
+    // Keep synchronous work within one scan window. Large sets go through
+    // the interruptible block path. Newly appended lines still need scanning.
+    if p.hits.len() <= 16384 && narrows(p.query, next) {
+        p.hits.retain { id => matches(row(lines, id), next) }
+    } else {
+        p.scanned = 0
+        p.hits.clear()
+    }
+    p.query = move next
+    p.cursor = 0
+}
+
+// Skip nonmatching runs with the same block search used by --filter.
+// A nearby hit usually belongs to the next line. Binary search only for gaps.
+priv fn find_rows(lines: Lines, begin: u64, end: u64, q: Query, probe: Option<Probe>, mut hits: Vec<u64>) {
+    let data = lines.data.view_of()
+    let limit = lines.starts[end]
+    let id = begin
+    while id < end {
+        let start = lines.starts[id]
+        let offset = if probe is .Some(key) { probe_offset(data[start..limit], key) }
+                     else { literal(data[start..limit], q.terms[0].text, q.terms[0].fold) }
+        let pos = start + offset
+        if pos >= limit { break }
+        if pos >= lines.starts[id + 1] {
+            id += 1
+            if pos >= lines.starts[id + 1] {
+                let hi = end
+                while id + 1 < hi {
+                    let mid = id + (hi - id) / 2
+                    if lines.starts[mid] <= pos { id = mid } else { hi = mid }
+                }
+            }
+        }
+        if probe.is_none() || matches(row(lines, id), q) { hits.push(id) }
+        id += 1
+    }
+}
+
+// A scan window must make forward progress without starving keyboard input.
+priv type ScanWindow = u64 where self >= 1 && self <= 16384
+
+priv fn advance(mut p: Picker, lines: Lines, count: ScanWindow) {
+    let end = std.num.min(lines.starts.len() - 1, p.scanned + count)
+    let probe = fuzzy_probe(lines.data.view_of()[lines.starts[p.scanned]..lines.starts[end]], p.query)
+    let literal_only = !p.query.fuzzy && p.query.terms.len() == 1 && !p.query.terms[0].exclude
+    if literal_only || probe.is_some() {
+        find_rows(lines, p.scanned, end, p.query, probe, mut p.hits)
+    } else if !p.query.terms.is_empty() {
+        for id in p.scanned..end {
+            if matches(row(lines, id), p.query) { p.hits.push(id) }
+        }
+    }
+    p.scanned = end
+}
+
+priv fn total(p: Picker) -> u64 {
+    if p.query.terms.is_empty() { p.scanned } else { p.hits.len() }
+}
+
+priv fn row_id(p: Picker, index: u64) -> u64 {
+    if p.query.terms.is_empty() { index } else { p.hits[index] }
+}
+
+priv fn erase(mut text: std.bytes.Bytes) {
+    let n = text.len()
+    if n == 0 { return }
+    n -= 1
+    while n > 0 && (text.view_of()[n] & 192) == 128 { n -= 1 }
+    text.truncate(n)
+}
+
+@derive(Copy)
+priv enum Action { Stay, Accept, Cancel }
+
+// Coalesce a paste into one scan, but apply any pending text before navigation.
+priv fn keys(mut p: Picker, lines: Lines, bytes: [u8], page: u64) -> Action {
+    let i: u64 = 0
+    let edited = false
+    let fuzzy = p.query.fuzzy
+    while i < bytes.len {
+        let key = bytes[i]
+        i += 1
+        if key == 27 {
+            if i >= bytes.len || (bytes[i] != 91 && bytes[i] != 79) { return .Cancel }
+            i += 1
+            if i >= bytes.len { break }
+            let code = bytes[i]
+            i += 1
+            key = 0
+            if code == 65 { key = 16 }
+            if code == 66 { key = 14 }
+            if code == 72 { key = 1 }
+            if code == 70 { key = 5 }
+            if code >= 48 && code <= 57 {
+                while i < bytes.len && bytes[i] < 64 { i += 1 }
+                if i < bytes.len && bytes[i] == 126 {
+                    if code == 53 { key = 2 }
+                    if code == 54 { key = 22 }
+                }
+                if i < bytes.len { i += 1 }
+            }
+        }
+        if key == 3 || key == 7 { return .Cancel }
+        if key == 127 || key == 8 { erase(mut p.text); edited = true; continue }
+        if key == 21 { p.text.clear(); edited = true; continue }
+        if key == 6 { fuzzy = !fuzzy; edited = true; continue }
+        if key >= 32 { p.text.push_byte(key); edited = true; continue }
+        if edited { refresh(mut p, lines, fuzzy); edited = false }
+        // Never accept the stale selection from the previous query.
+        while total(p) == 0 && p.scanned < lines.starts.len() - 1 {
+            advance(mut p, lines, 16384)
+        }
+        if key == 13 || key == 10 { return .Accept }
+        if total(p) == 0 { continue }
+        if key == 9 {
+            let id = row_id(p, p.cursor)
+            if !p.marks.remove(id) { let _ = p.marks.insert(id) }
+            key = 14
+        }
+        if key == 14 && p.cursor + 1 < total(p) { p.cursor += 1 }
+        if key == 16 && p.cursor > 0 { p.cursor -= 1 }
+        if key == 1 { p.cursor = 0 }
+        if key == 5 { p.cursor = total(p) - 1 }
+        if key == 2 { p.cursor -= std.num.min(p.cursor, page) }
+        if key == 22 { p.cursor = std.num.min(total(p) - 1, p.cursor + page) }
+    }
+    if edited { refresh(mut p, lines, fuzzy) }
+    .Stay
+}
+
+test "split chunks and final unterminated row" {
+    let lines = Lines {}
+    lines.data.push_str("a\n\nab")
+    index_chunk(mut lines, 0, false)
+    assert lines.starts.len() == 3
+    lines.data.push_str("c")
+    index_chunk(mut lines, 5, true)
+    assert std.text.from_utf8_slice(row(lines, 2))? == "abc"
+    assert row(lines, 1).len == 0
+}
+
+test "block search returns one hit per row across scan windows" {
+    let lines = Lines {}
+    lines.data.push_str("x x\nxx\n\nskip\nskip\nX\nxz\n\n")
+    index_chunk(mut lines, 0, true)
+    let p = Picker { mode: .Smart, query: compile_query("x", .Smart, false) }
+    advance(mut p, lines, 3)
+    advance(mut p, lines, 5)
+    assert p.hits == [0, 1, 5, 6]
+}
