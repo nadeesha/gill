@@ -25,6 +25,13 @@ git ls-files | gill -F
 Type to filter, press Tab to mark lines, then Enter to print your selection.
 Omit `-F` for literal matching.
 
+**Optional.** Use Gill as a drop-in replacement for `fzf` in simple pipelines
+like `git ls-files | fzf`. Run this in your shell or add it to `~/.zshrc` or `~/.bashrc`.
+
+```sh
+alias fzf='gill -F'
+```
+
 ## Compatibility
 
 Gill reads stdin or a file and writes selected lines to stdout. It uses its
