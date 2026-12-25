@@ -1,9 +1,5 @@
 # Gill benchmarks
 
-> [!IMPORTANT]
-> Gill is experimental. These results cover synthetic inputs and unranked
-> matching on one machine. Rare characters favor Gill's search strategy.
-
 See [fuzzy search and peak memory](#fuzzy-search-and-peak-memory) for the
 complete comparison. The tables below use the optimized Gill build.
 Original [Mac](bench/results/compare-macos-arm64.txt) and
@@ -106,8 +102,8 @@ ranked fuzzy matching, broad queries, memory use, or disk-cold startup.
 
 ## Reproduction
 
-Run `make bench` with the versions above on PATH or in the local tool directories
-described in the README. To change the sizes or sample count, use
+Run `make bench` with the versions above on PATH. To change the sizes or
+sample count, use
 `python3 bench/run.py --rows 100000 1000000 --runs 5` with peco and fzf on PATH.
 
 For `make linux-bench`, extract the official Linux arm64 releases of
